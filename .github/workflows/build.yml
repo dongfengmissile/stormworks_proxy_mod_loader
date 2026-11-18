@@ -1,0 +1,101 @@
+name: Build Windows package
+
+on:
+  push:
+    branches: ['**']
+    # Text-only pushes change no binary: keep the last build.
+    paths-ignore: ['**.md', 'LICENSE*']
+  workflow_dispatch:
+
+# A newer push to the same branch replaces a build still running.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build release
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc-posix
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Windows cross compiler and Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gcc-mingw-w64-x86-64-posix
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build dbghelp.dll
+        run: cargo +stable build --locked --release --target x86_64-pc-windows-gnu
+
+      - name: Package DLL only
+        run: |
+          mkdir -p dist
+          cd target/x86_64-pc-windows-gnu/release
+          zip ../../../dist/stormworks_proxy_mod_loader.zip dbghelp.dll
+
+      - name: Upload build ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaged-${{ github.sha }}
+          path: dist/stormworks_proxy_mod_loader.zip
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  publish:
+    name: Update latest-build prerelease
+    needs: build
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-latest-build
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD_SHA: ${{ github.sha }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      BUILD_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: packaged-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the newest default-branch build
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Keep superseded builds as artifacts without replacing the prerelease.
+          current_sha=$(gh api "repos/$GH_REPO/git/ref/heads/$DEFAULT_BRANCH" --jq .object.sha)
+          if [[ "$current_sha" != "$BUILD_SHA" ]]; then
+            echo "A newer commit exists; skipping prerelease update."
+            exit 0
+          fi
+
+          printf 'Automatic Windows GNU build of commit %s.\n\nWorkflow: %s\n\nUnzip dbghelp.dll into the Stormworks folder.\n' \
+            "$BUILD_SHA" "$BUILD_URL" > notes.md
+
+          if gh release view latest-build >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/latest-build" \
+              -f sha="$BUILD_SHA" -F force=true
+            gh release upload latest-build dist/stormworks_proxy_mod_loader.zip --clobber
+            gh release edit latest-build --title "Latest development build" \
+              --prerelease --latest=false --notes-file notes.md
+          else
+            gh release create latest-build dist/stormworks_proxy_mod_loader.zip --target "$BUILD_SHA" \
+              --title "Latest development build" --prerelease --latest=false \
+              --notes-file notes.md
+          fi
