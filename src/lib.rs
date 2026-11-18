@@ -1,0 +1,145 @@
+//! `dbghelp.dll`: a stand-in for the system DLL that `stormworks64.exe` imports (only for crash
+//! dumps), so the game loads it from its own folder on every launch. Every export forwards to
+//! the real `dbghelp.dll` in System32. Once the game has a window, the loader thread loads every
+//! `<game>/Mods/*.dll` (rename to `.dll.disabled` to skip one) and logs to the game's `log.txt`.
+//! It also creates `Mods/` and `UserData/` (for mods' logs and settings). Launching the game with
+//! `--no-mods` skips loading. Nothing in the game's files is modified.
+//! While mods load, `splash.rs` shows a loading bar in place of the Geometa logo and chime.
+
+mod splash;
+
+use std::ffi::c_void;
+use std::fs;
+use std::io::Write;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
+
+use windows_sys::core::BOOL;
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM};
+use windows_sys::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+
+include!(concat!(env!("OUT_DIR"), "/stubs.rs"));
+
+/// Address of each real export, same order as `NAMES`; the stubs jump through it.
+static REAL: [AtomicUsize; NAMES.len()] = [const { AtomicUsize::new(0) }; NAMES.len()];
+
+extern "C" fn missing() -> usize {
+    0
+}
+
+/// Loads System32's dbghelp by full path (a bare name would find this DLL again).
+fn load_real() {
+    let mut dir = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
+    let path: Vec<u16> = dir[..len].iter().copied().chain("\\dbghelp.dll\0".encode_utf16()).collect();
+    let real = unsafe { LoadLibraryW(path.as_ptr()) };
+    for (slot, name) in REAL.iter().zip(NAMES) {
+        let f = if real.is_null() { None } else { unsafe { GetProcAddress(real, name.as_ptr().cast()) } };
+        slot.store(f.map_or(missing as *const () as usize, |f| f as *const () as usize), Ordering::Relaxed);
+    }
+}
+
+unsafe extern "system" fn is_game_window(hwnd: HWND, found: LPARAM) -> BOOL {
+    let mut pid = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 {
+        *(found as *mut bool) = true;
+        return 0;
+    }
+    1
+}
+
+/// The game's own `log.txt`: `WinMain` truncates it (`fopen "w"`) at every launch and never
+/// writes to it, so it is ours once the game window is open. std opens it sharing read/write,
+/// which the game's still-open handle allows.
+fn open_log(game: &Path) -> Option<fs::File> {
+    fs::OpenOptions::new().append(true).create(true).open(game.join("log.txt")).ok()
+}
+
+fn log(file: &mut Option<fs::File>, message: &str) {
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    if let Some(file) = file {
+        let _ = writeln!(file, "[{:02}:{:02}:{:02}.{:03}] {message}", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    }
+}
+
+/// NUL-terminated UTF-16 for Win32 calls.
+fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain([0]).collect()
+}
+
+/// Enabled mods: `Mods/*.dll`, sorted by name. `*.dll.disabled` does not end in `.dll`.
+fn enabled_mods(game: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(game.join("Mods")).into_iter().flatten().flatten();
+    let mut mods: Vec<PathBuf> = entries.map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll"))).collect();
+    mods.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    mods
+}
+
+fn run() {
+    // The game folder: the exe that loaded us.
+    let Some(game) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf())) else { return };
+    for dir in ["Mods", "UserData"] {
+        let _ = fs::create_dir_all(game.join(dir));
+    }
+    let no_mods = std::env::args().any(|a| a == "--no-mods");
+
+    // Mods are written to be injected into a running game, so wait until it has a window.
+    // That is also after WinMain truncated log.txt.
+    // shortcut: "has a visible window" is the readiness signal; hook a game init function if a mod needs later.
+    loop {
+        let mut found = false;
+        unsafe { EnumWindows(Some(is_game_window), &mut found as *mut bool as LPARAM) };
+        if found {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let mut file = open_log(&game);
+    log(&mut file, &format!("mod loader {} in {}", env!("CARGO_PKG_VERSION"), game.display()));
+    if no_mods {
+        return log(&mut file, "--no-mods: loading nothing");
+    }
+    match SPLASH.get() {
+        Some(Ok(())) => log(&mut file, "loading bar in place of the splash logo"),
+        Some(Err(e)) => log(&mut file, &format!("no loading bar: {e}")),
+        None => {}
+    }
+    log(&mut file, "game window open, loading mods");
+    let mods = enabled_mods(&game);
+    splash::TOTAL.store(mods.len(), Ordering::Relaxed);
+    // One at a time, in name order.
+    for path in mods {
+        *splash::CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = path.file_name().unwrap_or_default().to_string_lossy().into();
+        let handle = unsafe { LoadLibraryW(wide(path.as_os_str()).as_ptr()) };
+        let result = if handle.is_null() { std::io::Error::last_os_error().to_string() } else { "loaded".into() };
+        log(&mut file, &format!("{}: {result}", path.display()));
+        splash::LOADED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+static SPLASH: OnceLock<Result<(), String>> = OnceLock::new();
+
+#[no_mangle]
+pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {
+    const DLL_PROCESS_ATTACH: u32 = 1;
+    if reason == DLL_PROCESS_ATTACH {
+        unsafe { DisableThreadLibraryCalls(module) };
+        load_real();
+        let _ = SPLASH.set(splash::install());
+        // Loading mods under the loader lock deadlocks; the thread runs after it is released.
+        let _ = thread::Builder::new().name("mod-loader".into()).spawn(|| {
+            run();
+            splash::DONE.store(true, Ordering::Release);
+        });
+    }
+    1
+}
