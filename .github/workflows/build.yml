@@ -21,13 +21,16 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc-posix
+      CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc-posix
+      CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++-posix
+      AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
     steps:
       - uses: actions/checkout@v6
 
       - name: Install Windows cross compiler and Rust
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends gcc-mingw-w64-x86-64-posix
+          sudo apt-get install --yes --no-install-recommends gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
 
       - uses: Swatinem/rust-cache@v2
