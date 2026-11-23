@@ -9,8 +9,12 @@ name = "dbghelp"
 crate-type = ["cdylib"]
 
 [dependencies]
+# Same overlay stack and versions as stormworks_aero (hooks wglSwapBuffers + the window proc).
+imgui = { version = "0.12", features = ["tables-api"] }
+hudhook = { version = "0.7.1", default-features = false, features = ["opengl3"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_SystemInformation",
@@ -21,3 +25,7 @@ windows-sys = { version = "0.61", features = [
 [profile.release]
 strip = true
 lto = true
+
+[[example]]
+name = "test_mod"
+crate-type = ["cdylib"]
