@@ -18,7 +18,7 @@ creates:
 Stormworks/
   dbghelp.dll        the loader
   Mods/              mod DLLs
-  UserData/          for mods' logs and settings files
+  UserData/          mods' settings files, logs in UserData/logs/
   log.txt            this file was always empty, so the loader logs into it now
 ```
 

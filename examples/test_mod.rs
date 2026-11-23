@@ -1,11 +1,12 @@
 //! A mod that only exercises the manager's C ABI: copy `test_mod.dll` into `Mods/`, open the
 //! manager (F6), change its values, untick "Activated". Each call is appended to
-//! `UserData/test_mod.log`.
+//! `UserData/logs/test_mod.log`.
 use std::ffi::{c_char, CStr};
 use std::io::Write;
 
 fn note(line: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open("UserData/test_mod.log") {
+    let _ = std::fs::create_dir_all("UserData/logs");
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open("UserData/logs/test_mod.log") {
         let _ = writeln!(f, "{line}");
     }
 }
