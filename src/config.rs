@@ -36,6 +36,8 @@ pub enum Kind {
     Key,
     /// A key held down: `Ctrl`, `Shift`, `Alt`, a key name, or `None`.
     Hold,
+    /// Text shown with the mod (`note - - <text>`), e.g. when unloading it is safe.
+    Note,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +60,7 @@ pub fn parse_describe(text: &str) -> Vec<Item> {
                 "bool" => Kind::Bool,
                 "key" => Kind::Key,
                 "hold" => Kind::Hold,
+                "note" => Kind::Note,
                 _ => return None,
             };
             let (id, default) = (w.next()?.to_string(), w.next()?.to_string());
@@ -129,6 +132,8 @@ mod tests {
         let tip = "Replaces the game's air forces.".to_string();
         assert_eq!(items[0], Item { kind: Kind::Bool, id: "flight_model".into(), default: "true".into(), label: "Plugin flight model".into(), tip });
         assert_eq!(items[2].tip, "");
+        let note = parse_describe("note - - Unload with no vehicles spawned.");
+        assert_eq!((note[0].kind, note[0].label.as_str()), (Kind::Note, "Unload with no vehicles spawned."));
         assert_eq!((items[1].kind, items[1].label.as_str()), (Kind::Key, "undo"));
         assert_eq!((items[2].kind, items[2].default.as_str()), (Kind::Hold, "Ctrl"));
     }

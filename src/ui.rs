@@ -174,7 +174,9 @@ impl Manager {
             let m = &r.mods[i];
             let loaded = m.handle != 0;
             let mut active = loaded;
-            let can = !busy && (!loaded || m.can_unload());
+            let can_unload = r.can_unload(i);
+            let later: Vec<String> = r.later(i).iter().map(|&j| r.mods[j].name.clone()).collect();
+            let can = !busy && (!loaded || can_unload);
             ui.disabled(!can, || {
                 if ui.checkbox("Activated", &mut active) && active != loaded {
                     r.busy = true;
@@ -185,8 +187,12 @@ impl Manager {
                     });
                 }
             });
-            if loaded && !m.can_unload() && ui.is_item_hovered_with_flags(ItemHoveredFlags::ALLOW_WHEN_DISABLED) {
-                ui.tooltip_text("This mod cannot be unloaded while the game runs: untick \"Load at startup\" and restart.");
+            if loaded && ui.is_item_hovered_with_flags(ItemHoveredFlags::ALLOW_WHEN_DISABLED) {
+                if !can_unload {
+                    ui.tooltip_text("Cannot be unloaded while the game runs (it, or a mod loaded after it, has no unload): untick \"Load at startup\" and restart.");
+                } else if !later.is_empty() {
+                    ui.tooltip_text(format!("Also unloads and reloads, newer first: {}", later.join(", ")));
+                }
             }
             ui.same_line();
             ui.disabled(busy, || {
@@ -199,6 +205,9 @@ impl Manager {
                 }
             });
             let items = r.mods[i].items.clone();
+            for it in items.iter().filter(|it| it.kind == Kind::Note) {
+                ui.text_colored([1.0, 0.8, 0.3, 1.0], &it.label);
+            }
             if items.is_empty() {
                 ui.text_disabled(if loaded { "no settings" } else { "settings show once the mod has been loaded" });
             }
@@ -222,7 +231,7 @@ impl Manager {
         // (binding, "mod: label") of every binding in use.
         let mut all: Vec<(String, String)> = vec![(r.manager_key(), "Mod manager: open".into())];
         for m in &r.mods {
-            let keys = m.items.iter().filter(|it| it.kind != Kind::Bool);
+            let keys = m.items.iter().filter(|it| matches!(it.kind, Kind::Key | Kind::Hold));
             all.extend(keys.map(|it| (m.value(it), format!("{}: {}", m.name, it.label))).filter(|(v, _)| v != "None"));
         }
         let others = |value: &str, me: &str| -> Vec<String> { all.iter().filter(|(v, w)| v == value && w != me).map(|(_, w)| w.clone()).collect() };
@@ -235,7 +244,7 @@ impl Manager {
         }
         for i in 0..r.mods.len() {
             let items = r.mods[i].items.clone();
-            if !items.iter().any(|it| it.kind != Kind::Bool) {
+            if !items.iter().any(|it| matches!(it.kind, Kind::Key | Kind::Hold)) {
                 continue;
             }
             let _id = ui.push_id_usize(i);
@@ -243,7 +252,7 @@ impl Manager {
             ui.separator();
             ui.text_colored([0.6, 0.8, 1.0, 1.0], &r.mods[i].name);
             // All of this mod's bindings at once.
-            let keys: Vec<&config::Item> = items.iter().filter(|it| it.kind != Kind::Bool).collect();
+            let keys: Vec<&config::Item> = items.iter().filter(|it| matches!(it.kind, Kind::Key | Kind::Hold)).collect();
             let all_default = keys.iter().all(|it| r.mods[i].value(it) == it.default);
             let all_clear = keys.iter().all(|it| r.mods[i].value(it) == "None");
             ui.same_line();
@@ -260,7 +269,7 @@ impl Manager {
                     self.capture = None;
                 }
             });
-            for (j, it) in items.iter().enumerate().filter(|(_, it)| it.kind != Kind::Bool) {
+            for (j, it) in items.iter().enumerate().filter(|(_, it)| matches!(it.kind, Kind::Key | Kind::Hold)) {
                 let value = r.mods[i].value(it);
                 let label = if it.kind == Kind::Hold { format!("{} (hold)", it.label) } else { it.label.clone() };
                 let clash = if value == "None" { Vec::new() } else { others(&value, &format!("{}: {}", r.mods[i].name, it.label)) };
@@ -274,6 +283,8 @@ impl Manager {
 
 impl ImguiRenderLoop for Manager {
     fn initialize<'a>(&'a mut self, ctx: &mut Context, _render_context: &'a mut dyn RenderContext) {
+        // hudhook subclasses the window right after this, in the same frame.
+        crate::MANAGER_UP.store(true, std::sync::atomic::Ordering::SeqCst);
         ctx.set_ini_filename(None);
     }
 

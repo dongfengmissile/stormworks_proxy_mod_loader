@@ -104,6 +104,15 @@ fn run() {
         let game = game.clone();
         let _ = thread::Builder::new().name("mods-watch".into()).spawn(move || mods::watch(&game));
     }
+    // Before any mod: its wglSwapBuffers hook and window procedure stay at the bottom of the
+    // chains, under every mod (they come out newest first).
+    start_manager();
+    // Its window procedure first too: overlays subclass the window on their first frame, and the
+    // newest hook draws first, so a mod's would otherwise go in under the manager's.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while !MANAGER_UP.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+        thread::sleep(Duration::from_millis(20));
+    }
     if no_mods {
         log("--no-mods: loading nothing");
     } else {
@@ -127,7 +136,6 @@ fn run() {
         mods::set_busy(false);
     }
     splash::DONE.store(true, Ordering::Release);
-    start_manager();
 }
 
 fn start_manager() {
@@ -152,6 +160,8 @@ fn start_manager() {
 static SELF: AtomicUsize = AtomicUsize::new(0);
 
 static SPLASH: OnceLock<Result<(), String>> = OnceLock::new();
+/// The manager's overlay drew its first frame: its window procedure is in.
+pub(crate) static MANAGER_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[no_mangle]
 pub extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> i32 {

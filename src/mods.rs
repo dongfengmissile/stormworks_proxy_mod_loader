@@ -6,7 +6,11 @@
 //! swml_get(id: *const c_char) -> *const c_char        current value (null: unknown), for settings
 //!                                                     the mod's own UI changes too
 //! swml_unload() -> bool                 hooks removed, threads stopped: true = safe to FreeLibrary
+//! swml_ready() -> bool                  hooks in: the next mod may load (waited for, up to 15 s)
 //! ```
+//!
+//! Mods hook the same game functions on top of each other, so they come out newest first: taking
+//! one out first takes out (and afterwards reloads) every mod loaded after it.
 //!
 //! Values live in `UserData/<mod>.ini`; the load order and the manager key in
 //! `UserData/modloader.ini`. A mod that is not loaded shows the settings it described last time
@@ -26,6 +30,7 @@ type Describe = unsafe extern "C" fn() -> *const c_char;
 type Set = unsafe extern "C" fn(*const c_char, *const c_char);
 type Get = unsafe extern "C" fn(*const c_char) -> *const c_char;
 type Unload = unsafe extern "C" fn() -> bool;
+type Ready = unsafe extern "C" fn() -> bool;
 
 pub struct Mod {
     /// File name without `.dll` / `.dll.disabled`.
@@ -33,6 +38,8 @@ pub struct Mod {
     /// Loads at game start (the file ends in `.dll`).
     pub startup: bool,
     pub handle: usize,
+    /// When it was loaded, of the mods loaded now: they come out newest first.
+    pub seq: u64,
     pub status: String,
     pub items: Vec<Item>,
     /// Everything in its ini, values for settings it no longer describes included.
@@ -40,14 +47,12 @@ pub struct Mod {
     set: Option<Set>,
     get: Option<Get>,
     unload: Option<Unload>,
+    ready: Option<Ready>,
 }
 
 impl Mod {
     pub fn value(&self, item: &Item) -> String {
         config::get(&self.saved, &item.id).unwrap_or(&item.default).to_string()
-    }
-    pub fn can_unload(&self) -> bool {
-        self.unload.is_some()
     }
 }
 
@@ -59,6 +64,7 @@ pub struct Registry {
     pub busy: bool,
     /// Bumped by every refresh: mod indices held across frames are stale.
     pub generation: u64,
+    next_seq: u64,
 }
 
 pub static REG: Mutex<Option<Registry>> = Mutex::new(None);
@@ -119,16 +125,18 @@ impl Registry {
             .map(|name| Mod {
                 startup: startup[&name],
                 handle: 0,
+                seq: 0,
                 status: "not loaded".into(),
                 items: fs::read_to_string(described(game, &name)).map(|t| config::parse_describe(&t)).unwrap_or_default(),
                 saved: read_ini(&user(game, &format!("{name}.ini"))),
                 set: None,
                 get: None,
                 unload: None,
+                ready: None,
                 name,
             })
             .collect();
-        Registry { game: game.to_path_buf(), mods, settings, busy: false, generation: 0 }
+        Registry { game: game.to_path_buf(), mods, settings, busy: false, generation: 0, next_seq: 0 }
     }
 
     /// Reads `Mods/` again (new files, removed ones, renames done outside the game). Loaded mods
@@ -140,13 +148,25 @@ impl Registry {
             if let Some(o) = old.iter().position(|o| o.name == m.name && o.handle != 0) {
                 let o = old.remove(o);
                 m.saved = o.saved;
-                (m.handle, m.status, m.items, m.set, m.get, m.unload) = (o.handle, o.status, o.items, o.set, o.get, o.unload);
+                (m.handle, m.seq, m.status, m.items, m.set, m.get, m.unload, m.ready) = (o.handle, o.seq, o.status, o.items, o.set, o.get, o.unload, o.ready);
             }
         }
         new.mods.extend(old.into_iter().filter(|o| o.handle != 0));
         self.mods = new.mods;
         self.generation += 1;
         self.save_settings();
+    }
+
+    /// The loaded mods loaded after mod `i`, newest first: they come out before it.
+    pub fn later(&self, i: usize) -> Vec<usize> {
+        let mut later: Vec<usize> = (0..self.mods.len()).filter(|&j| self.mods[j].handle != 0 && self.mods[j].seq > self.mods[i].seq).collect();
+        later.sort_by_key(|&j| std::cmp::Reverse(self.mods[j].seq));
+        later
+    }
+
+    /// Mod `i` and every mod loaded after it can be unloaded.
+    pub fn can_unload(&self, i: usize) -> bool {
+        self.mods[i].unload.is_some() && self.later(i).iter().all(|&j| self.mods[j].unload.is_some())
     }
 
     pub fn manager_key(&self) -> String {
@@ -223,13 +243,15 @@ impl Registry {
     /// After `LoadLibraryW` returned `handle`: reads the mod's exports and sends it its values.
     pub fn loaded(&mut self, i: usize, handle: usize) {
         let export = |name: &CStr| unsafe { GetProcAddress(handle as HMODULE, name.as_ptr().cast()) }.map(|f| f as usize);
+        self.next_seq += 1;
         let m = &mut self.mods[i];
-        m.handle = handle;
+        (m.handle, m.seq) = (handle, self.next_seq);
         m.status = "loaded".into();
         unsafe {
             m.set = export(c"swml_set").map(|f| std::mem::transmute::<usize, Set>(f));
             m.get = export(c"swml_get").map(|f| std::mem::transmute::<usize, Get>(f));
             m.unload = export(c"swml_unload").map(|f| std::mem::transmute::<usize, Unload>(f));
+            m.ready = export(c"swml_ready").map(|f| std::mem::transmute::<usize, Ready>(f));
             m.items = Vec::new();
             if let Some(d) = export(c"swml_describe").map(|f| std::mem::transmute::<usize, Describe>(f)) {
                 let p = d();
@@ -248,7 +270,7 @@ impl Registry {
 
     fn unloaded(&mut self, i: usize, status: &str) {
         let m = &mut self.mods[i];
-        (m.handle, m.set, m.get, m.unload, m.status) = (0, None, None, None, status.into());
+        (m.handle, m.set, m.get, m.unload, m.ready, m.status) = (0, None, None, None, None, status.into());
     }
 }
 
@@ -266,11 +288,43 @@ pub fn load(i: usize) -> String {
         return e;
     }
     r.loaded(i, handle);
+    let ready = r.mods[i].ready;
+    drop(g);
+    // Unlocked: the mod's bootstrap and first overlay frame run while we wait.
+    if let Some(ready) = ready {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !unsafe { ready() } {
+            if std::time::Instant::now() >= until {
+                return "loaded (not ready after 15 s)".into();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
     "loaded".into()
 }
 
-/// Unloads mod `i` if it says it is safe (`swml_unload` returned true).
+/// Unloads mod `i`: first every mod loaded after it (newest first), then `i`, then those again.
 pub fn unload(i: usize) -> String {
+    let later = reg().as_ref().map(|r| r.later(i)).unwrap_or_default();
+    for &j in &later {
+        let s = unload_one(j);
+        if s != "unloaded" {
+            return format!("not unloaded: {} {s}", reg().as_ref().map(|r| r.mods[j].name.clone()).unwrap_or_default());
+        }
+    }
+    let status = unload_one(i);
+    let name = reg().as_ref().map(|r| r.mods[i].name.clone()).unwrap_or_default();
+    crate::log(&format!("{name}: {status}"));
+    for &j in later.iter().rev() {
+        // The name first: a registry guard in the same statement would be held through `load`.
+        let name = reg().as_ref().map(|r| r.mods[j].name.clone()).unwrap_or_default();
+        crate::log(&format!("reloading {name}: {}", load(j)));
+    }
+    status
+}
+
+/// Unloads mod `i` if it says it is safe (`swml_unload` returned true).
+fn unload_one(i: usize) -> String {
     let Some((handle, Some(f))) = reg().as_ref().map(|r| (r.mods[i].handle, r.mods[i].unload)) else {
         return "no swml_unload: restart required".into();
     };
