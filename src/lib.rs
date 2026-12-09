@@ -100,17 +100,20 @@ fn run() {
     open_log(&game);
     log(&format!("mod loader {} in {}", env!("CARGO_PKG_VERSION"), game.display()));
     *mods::reg() = Some(mods::Registry::scan(&game));
+    // Until the startup loads are done: holds off the watcher's refresh (it moves the indices)
+    // and the manager's own loads / unloads.
+    mods::set_busy(true);
     {
         let game = game.clone();
         let _ = thread::Builder::new().name("mods-watch".into()).spawn(move || mods::watch(&game));
     }
     // Before any mod: its wglSwapBuffers hook and window procedure stay at the bottom of the
     // chains, under every mod (they come out newest first).
-    start_manager();
+    let manager = start_manager();
     // Its window procedure first too: overlays subclass the window on their first frame, and the
     // newest hook draws first, so a mod's would otherwise go in under the manager's.
     let until = std::time::Instant::now() + Duration::from_secs(10);
-    while !MANAGER_UP.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+    while manager && !MANAGER_UP.load(Ordering::SeqCst) && std::time::Instant::now() < until {
         thread::sleep(Duration::from_millis(20));
     }
     if no_mods {
@@ -125,20 +128,19 @@ fn run() {
         let startup: Vec<(usize, String)> =
             mods::reg().as_ref().map(|r| r.mods.iter().enumerate().filter(|(_, m)| m.startup).map(|(i, m)| (i, m.name.clone())).collect()).unwrap_or_default();
         splash::TOTAL.store(startup.len(), Ordering::Relaxed);
-        // Holds off the Mods/ watcher's refresh, which would move the indices.
-        mods::set_busy(true);
         // One at a time, in load order.
         for (i, name) in startup {
             *splash::CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = format!("{name}.dll");
-            log(&format!("{name}: {}", mods::load(i)));
+            mods::load(i);
             splash::LOADED.fetch_add(1, Ordering::Relaxed);
         }
-        mods::set_busy(false);
     }
+    mods::set_busy(false);
     splash::DONE.store(true, Ordering::Release);
 }
 
-fn start_manager() {
+/// True if the overlay is in.
+fn start_manager() -> bool {
     use hudhook::hooks::opengl3::ImguiOpenGl3Hooks;
     use hudhook::{windows, Hudhook};
     let module = SELF.load(Ordering::Relaxed);
@@ -151,10 +153,14 @@ fn start_manager() {
             .map_err(|status| format!("{status:?}"))
     };
     match std::panic::catch_unwind(apply) {
-        Ok(Ok(())) => log("mod manager ready"),
+        Ok(Ok(())) => {
+            log("mod manager ready");
+            return true;
+        }
         Ok(Err(e)) => log(&format!("mod manager overlay failed: {e}")),
         Err(_) => log("mod manager overlay setup panicked"),
     }
+    false
 }
 
 static SELF: AtomicUsize = AtomicUsize::new(0);

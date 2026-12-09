@@ -95,10 +95,13 @@ pub fn ordered(mut found: Vec<String>, saved: &[String]) -> Vec<String> {
     out
 }
 
-/// A mod's name and whether it loads at startup, from its file name in `Mods/`.
+/// A mod's name and whether it loads at startup, from its file name in `Mods/`. `modloader` is
+/// not a mod: its `UserData/modloader.ini` is the manager's own.
 pub fn mod_file(file: &str) -> Option<(String, bool)> {
     let lower = file.to_ascii_lowercase();
-    if lower.ends_with(".dll") {
+    if lower.starts_with("modloader.dll") {
+        None
+    } else if lower.ends_with(".dll") {
         Some((file[..file.len() - 4].to_string(), true))
     } else if lower.ends_with(".dll.disabled") {
         Some((file[..file.len() - 13].to_string(), false))
@@ -155,5 +158,8 @@ mod tests {
         assert_eq!(mod_file("Aero.DLL"), Some(("Aero".into(), true)));
         assert_eq!(mod_file("Aero.dll.disabled"), Some(("Aero".into(), false)));
         assert_eq!(mod_file("notes.txt"), None);
+        assert_eq!(mod_file("ModLoader.dll"), None);
+        assert_eq!(mod_file("modloader.dll.disabled"), None);
+        assert_eq!(mod_file("modloader2.dll"), Some(("modloader2".into(), true)));
     }
 }

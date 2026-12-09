@@ -119,9 +119,10 @@ impl Manager {
     fn window(&mut self, ui: &Ui) {
         let mut g = reg();
         let Some(r) = g.as_mut() else { return };
-        if r.generation != self.generation {
+        // The list changed, or a load / unload runs (mods' settings are greyed out): no mod capture.
+        if r.generation != self.generation || r.busy {
             self.generation = r.generation;
-            self.capture = self.capture.filter(|c| c.0.is_none()); // the list changed under a mod's capture
+            self.capture = self.capture.filter(|c| c.0.is_none());
         }
         let mut open = self.open;
         ui.window("Mod manager##swml").size([820.0, 520.0], Condition::FirstUseEver).opened(&mut open).build(|| {
@@ -182,7 +183,7 @@ impl Manager {
                     r.busy = true;
                     // Not on the render thread: a mod's DllMain or unload may wait for a frame.
                     std::thread::spawn(move || {
-                        let _ = if active { mods::load(i) } else { mods::unload(i) };
+                        if active { mods::load(i) } else { mods::unload(i) }
                         mods::set_busy(false);
                     });
                 }
@@ -205,6 +206,8 @@ impl Manager {
                 }
             });
             let items = r.mods[i].items.clone();
+            // A load sends the values unlocked: a change now could be overwritten or not sent.
+            let _off = ui.begin_disabled(busy);
             for it in items.iter().filter(|it| it.kind == Kind::Note) {
                 ui.text_colored([1.0, 0.8, 0.3, 1.0], &it.label);
             }
@@ -248,6 +251,7 @@ impl Manager {
                 continue;
             }
             let _id = ui.push_id_usize(i);
+            let _off = ui.begin_disabled(r.busy);
             ui.spacing();
             ui.separator();
             ui.text_colored([0.6, 0.8, 1.0, 1.0], &r.mods[i].name);

@@ -9,6 +9,9 @@
 //! swml_ready() -> bool                  hooks in: the next mod may load (waited for, up to 15 s)
 //! ```
 //!
+//! The registry lock is held every frame, so a thread other than the render thread never holds
+//! it while a mod's code runs: that code may wait for a frame.
+//!
 //! Mods hook the same game functions on top of each other, so they come out newest first: taking
 //! one out first takes out (and afterwards reloads) every mod loaded after it.
 //!
@@ -47,7 +50,6 @@ pub struct Mod {
     set: Option<Set>,
     get: Option<Get>,
     unload: Option<Unload>,
-    ready: Option<Ready>,
 }
 
 impl Mod {
@@ -132,7 +134,6 @@ impl Registry {
                 set: None,
                 get: None,
                 unload: None,
-                ready: None,
                 name,
             })
             .collect();
@@ -148,7 +149,7 @@ impl Registry {
             if let Some(o) = old.iter().position(|o| o.name == m.name && o.handle != 0) {
                 let o = old.remove(o);
                 m.saved = o.saved;
-                (m.handle, m.seq, m.status, m.items, m.set, m.get, m.unload, m.ready) = (o.handle, o.seq, o.status, o.items, o.set, o.get, o.unload, o.ready);
+                (m.handle, m.seq, m.status, m.items, m.set, m.get, m.unload) = (o.handle, o.seq, o.status, o.items, o.set, o.get, o.unload);
             }
         }
         new.mods.extend(old.into_iter().filter(|o| o.handle != 0));
@@ -226,6 +227,10 @@ impl Registry {
     pub fn set_startup(&mut self, i: usize, on: bool) -> Result<(), String> {
         let m = &self.mods[i];
         let (from, to) = (mod_path(&self.game, &m.name, m.startup), mod_path(&self.game, &m.name, on));
+        // The rename would replace it.
+        if to.exists() {
+            return Err(format!("{} also exists: remove one of the two", to.display()));
+        }
         fs::rename(&from, &to).map_err(|e| format!("rename {} failed: {e}", from.display()))?;
         self.mods[i].startup = on;
         Ok(())
@@ -240,57 +245,72 @@ impl Registry {
         mod_path(&self.game, &self.mods[i].name, self.mods[i].startup)
     }
 
-    /// After `LoadLibraryW` returned `handle`: reads the mod's exports and sends it its values.
-    pub fn loaded(&mut self, i: usize, handle: usize) {
-        let export = |name: &CStr| unsafe { GetProcAddress(handle as HMODULE, name.as_ptr().cast()) }.map(|f| f as usize);
+    /// After `LoadLibraryW` returned `handle`: records the mod and returns the values to send it.
+    /// `set` and `get` are recorded only after those are sent.
+    fn loaded(&mut self, i: usize, handle: usize, unload: Option<Unload>, text: Option<String>) -> Vec<(CString, CString)> {
         self.next_seq += 1;
         let m = &mut self.mods[i];
-        (m.handle, m.seq) = (handle, self.next_seq);
+        (m.handle, m.seq, m.unload) = (handle, self.next_seq, unload);
         m.status = "loaded".into();
-        unsafe {
-            m.set = export(c"swml_set").map(|f| std::mem::transmute::<usize, Set>(f));
-            m.get = export(c"swml_get").map(|f| std::mem::transmute::<usize, Get>(f));
-            m.unload = export(c"swml_unload").map(|f| std::mem::transmute::<usize, Unload>(f));
-            m.ready = export(c"swml_ready").map(|f| std::mem::transmute::<usize, Ready>(f));
-            m.items = Vec::new();
-            if let Some(d) = export(c"swml_describe").map(|f| std::mem::transmute::<usize, Describe>(f)) {
-                let p = d();
-                let text = if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() };
-                m.items = config::parse_describe(&text);
-                let path = described(&self.game, &m.name);
-                let _ = fs::create_dir_all(path.parent().unwrap_or(&self.game)).and_then(|_| fs::write(path, text));
-            }
+        m.items = Vec::new();
+        if let Some(text) = text {
+            m.items = config::parse_describe(&text);
+            let path = described(&self.game, &m.name);
+            let _ = fs::create_dir_all(path.parent().unwrap_or(&self.game)).and_then(|_| fs::write(path, text));
         }
-        if let Some(set) = m.set {
-            for item in &m.items {
-                unsafe { set(c(&item.id).as_ptr(), c(&m.value(item)).as_ptr()) };
-            }
-        }
+        m.items.iter().map(|item| (c(&item.id), c(&m.value(item)))).collect()
     }
 
     fn unloaded(&mut self, i: usize, status: &str) {
         let m = &mut self.mods[i];
-        (m.handle, m.set, m.get, m.unload, m.ready, m.status) = (0, None, None, None, None, status.into());
+        (m.handle, m.set, m.get, m.unload, m.status) = (0, None, None, None, status.into());
     }
 }
 
-/// Loads mod `i` now. The registry is unlocked during `LoadLibraryW`: the mod's `DllMain` runs
-/// under the loader lock and must not wait for the render thread holding the registry.
-pub fn load(i: usize) -> String {
-    let Some(path) = reg().as_ref().map(|r| r.path(i)) else { return String::new() };
+/// Loads mod `i` now and logs the result.
+pub fn load(i: usize) {
+    let Some((path, name)) = reg().as_ref().map(|r| (r.path(i), r.mods[i].name.clone())) else { return };
+    let status = load_from(i, &path);
+    crate::log(&format!("{name}: {status}"));
+}
+
+/// The registry is unlocked while the mod's code runs (`DllMain`, `swml_describe`, the first
+/// `swml_set`s, `swml_ready`): it may wait for a frame, and every frame takes the registry.
+fn load_from(i: usize, path: &Path) -> String {
     let wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain([0]).collect();
     let handle = unsafe { LoadLibraryW(wide.as_ptr()) } as usize;
-    let mut g = reg();
-    let Some(r) = g.as_mut() else { return String::new() };
     if handle == 0 {
-        let e = std::io::Error::last_os_error().to_string();
-        r.mods[i].status = format!("failed: {e}");
+        let e = format!("failed: {}", std::io::Error::last_os_error());
+        if let Some(r) = reg().as_mut() {
+            r.mods[i].status = e.clone();
+        }
         return e;
     }
-    r.loaded(i, handle);
-    let ready = r.mods[i].ready;
-    drop(g);
-    // Unlocked: the mod's bootstrap and first overlay frame run while we wait.
+    let export = |name: &CStr| unsafe { GetProcAddress(handle as HMODULE, name.as_ptr().cast()) }.map(|f| f as usize);
+    let (set, get, unload, ready, describe) = unsafe {
+        (
+            export(c"swml_set").map(|f| std::mem::transmute::<usize, Set>(f)),
+            export(c"swml_get").map(|f| std::mem::transmute::<usize, Get>(f)),
+            export(c"swml_unload").map(|f| std::mem::transmute::<usize, Unload>(f)),
+            export(c"swml_ready").map(|f| std::mem::transmute::<usize, Ready>(f)),
+            export(c"swml_describe").map(|f| std::mem::transmute::<usize, Describe>(f)),
+        )
+    };
+    let text = describe.map(|d| unsafe {
+        let p = d();
+        if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+    });
+    let Some(values) = reg().as_mut().map(|r| r.loaded(i, handle, unload, text)) else { return String::new() };
+    // The manager greys out settings while busy, so none change before `set` is recorded.
+    if let Some(set) = set {
+        for (id, value) in &values {
+            unsafe { set(id.as_ptr(), value.as_ptr()) };
+        }
+    }
+    if let Some(r) = reg().as_mut() {
+        (r.mods[i].set, r.mods[i].get) = (set, get);
+    }
+    // The mod's bootstrap and first overlay frame run while we wait.
     if let Some(ready) = ready {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !unsafe { ready() } {
@@ -304,45 +324,41 @@ pub fn load(i: usize) -> String {
 }
 
 /// Unloads mod `i`: first every mod loaded after it (newest first), then `i`, then those again.
-pub fn unload(i: usize) -> String {
+/// If one of them refuses, `i` stays loaded and the ones already out are loaded again.
+pub fn unload(i: usize) {
     let later = reg().as_ref().map(|r| r.later(i)).unwrap_or_default();
-    for &j in &later {
-        let s = unload_one(j);
-        if s != "unloaded" {
-            return format!("not unloaded: {} {s}", reg().as_ref().map(|r| r.mods[j].name.clone()).unwrap_or_default());
-        }
+    let out: Vec<usize> = later.iter().copied().take_while(|&j| unload_one(j)).collect();
+    if out.len() == later.len() {
+        unload_one(i);
     }
-    let status = unload_one(i);
-    let name = reg().as_ref().map(|r| r.mods[i].name.clone()).unwrap_or_default();
-    crate::log(&format!("{name}: {status}"));
-    for &j in later.iter().rev() {
-        // The name first: a registry guard in the same statement would be held through `load`.
-        let name = reg().as_ref().map(|r| r.mods[j].name.clone()).unwrap_or_default();
-        crate::log(&format!("reloading {name}: {}", load(j)));
+    for &j in out.iter().rev() {
+        load(j);
     }
-    status
 }
 
-/// Unloads mod `i` if it says it is safe (`swml_unload` returned true).
-fn unload_one(i: usize) -> String {
-    let Some((handle, Some(f))) = reg().as_ref().map(|r| (r.mods[i].handle, r.mods[i].unload)) else {
-        return "no swml_unload: restart required".into();
+/// Unloads mod `i` if it says it is safe (`swml_unload` returned true), and logs the result.
+fn unload_one(i: usize) -> bool {
+    let Some((name, handle, f)) = reg().as_ref().map(|r| (r.mods[i].name.clone(), r.mods[i].handle, r.mods[i].unload)) else { return false };
+    let Some(f) = f else {
+        crate::log(&format!("{name}: no swml_unload, restart required"));
+        return false;
     };
     // Unlocked: the mod may be waiting for its own render hook, which may need the registry.
-    let status = if unsafe { f() } {
-        unsafe { FreeLibrary(handle as HMODULE) };
-        "unloaded"
-    } else {
-        "refused to unload"
-    };
+    let ok = unsafe { f() };
+    let status = if ok { "unloaded" } else { "refused to unload" };
     if let Some(r) = reg().as_mut() {
-        if status == "unloaded" {
+        if ok {
             r.unloaded(i, status);
         } else {
             r.mods[i].status = status.into();
         }
     }
-    status.into()
+    // Only after its functions are cleared: the render thread calls them under the registry lock.
+    if ok {
+        unsafe { FreeLibrary(handle as HMODULE) };
+    }
+    crate::log(&format!("{name}: {status}"));
+    ok
 }
 
 /// Refreshes the list whenever a file in `Mods/` is added, removed or renamed. The thread sleeps

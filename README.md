@@ -42,6 +42,7 @@ Press **F6** in game. The list follows DLLs added to, removed from or renamed in
 ### For mod authors
 
 All exports are optional; a mod without them still gets the startup checkbox and load order.
+A mod cannot be named `modloader`: `UserData/modloader.ini` is the manager's own file.
 
 ```rust
 #[no_mangle] extern "C" fn swml_describe() -> *const c_char;
@@ -55,6 +56,10 @@ All exports are optional; a mod without them still gets the startup checkbox and
 // function stack in load order.
 #[no_mangle] extern "C" fn swml_ready() -> bool;
 ```
+
+After the first values at load, `swml_set` and `swml_get` run on the game's render thread, inside a frame. Return at once: do not
+wait for a frame, or for a lock that one of your threads holds while it waits for a frame. Either
+one freezes the game.
 
 Mods come out newest first: unloading one first unloads every mod loaded after it, then loads those
 again. Unload a mod, replace its DLL, tick **Activated** again: a new build without restarting.
