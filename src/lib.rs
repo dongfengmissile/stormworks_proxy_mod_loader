@@ -10,6 +10,7 @@
 
 mod config;
 mod mods;
+mod resolve;
 mod splash;
 mod ui;
 
